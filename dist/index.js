@@ -59092,6 +59092,24 @@ class DotnetNunitParser {
 
 
 
+// The only place a trx outcome becomes a test result. Outcomes VSTest emits but
+// this parser does not name (Timeout, Aborted, Error, NotRunnable and the rest)
+// must not be reported as passing tests, so they fail like a Failed test does.
+function getOutcomeResult(outcome) {
+    switch (outcome) {
+        // PassedButRunAborted is a test that passed. The aborted run is reported
+        // by getRunFailure instead of by failing tests that did their job.
+        case 'Passed':
+        case 'PassedButRunAborted':
+            return 'success';
+        // Inconclusive is what Assert.Inconclusive produces: a test that opted out
+        case 'NotExecuted':
+        case 'Inconclusive':
+            return 'skipped';
+        default:
+            return 'failed';
+    }
+}
 class TestClass {
     name;
     constructor(name) {
@@ -59111,14 +59129,7 @@ class Test {
         this.error = error;
     }
     get result() {
-        switch (this.outcome) {
-            case 'Passed':
-                return 'success';
-            case 'NotExecuted':
-                return 'skipped';
-            case 'Failed':
-                return 'failed';
-        }
+        return getOutcomeResult(this.outcome);
     }
 }
 class DotnetTrxParser {
@@ -59190,10 +59201,42 @@ class DotnetTrxParser {
             const group = new TestGroupResult(null, tests);
             return new TestSuiteResult(testClass.name, [group]);
         });
+        const runFailure = this.getRunFailure(trx, suites);
+        if (runFailure) {
+            suites.push(runFailure);
+        }
         return new TestRunResult(path, suites, totalTime);
     }
+    // A test run can fail without any single test failing: the test host crashes,
+    // the run is aborted or times out. The run outcome is then the only record of
+    // it, and reporting such a run as successful hides the failure completely.
+    // When tests did fail, they already report it and this adds nothing.
+    getRunFailure(trx, suites) {
+        const summary = trx.TestRun.ResultSummary?.[0];
+        const outcome = summary?.$?.outcome;
+        // Legacy MSTest (mstest.exe) writes Warning for a run whose only problems are
+        // run-level warnings, such as code coverage. That run did not fail.
+        if (outcome === undefined || outcome === 'Completed' || outcome === 'Passed' || outcome === 'Warning') {
+            return undefined;
+        }
+        if (suites.some(s => s.result === 'failed')) {
+            return undefined;
+        }
+        const details = (summary?.RunInfos ?? [])
+            .flatMap(infos => infos.RunInfo ?? [])
+            .filter(info => getOutcomeResult(info.$.outcome) === 'failed')
+            .flatMap(info => info.Text ?? [])
+            .join('\n')
+            .trim();
+        const message = `Test run finished with outcome ${outcome} and no failing test`;
+        const error = this.options.parseErrors
+            ? { message, details: details.length > 0 ? details : message }
+            : undefined;
+        const test = new TestCaseResult(`Test run outcome: ${outcome}`, 'failed', 0, error);
+        return new TestSuiteResult('Test run', [new TestGroupResult(null, [test])], 0);
+    }
     getErrorInfo(testResult) {
-        if (testResult.$.outcome !== 'Failed') {
+        if (getOutcomeResult(testResult.$.outcome) !== 'failed') {
             return undefined;
         }
         const output = testResult.Output;
@@ -59427,17 +59470,25 @@ class JavaJunitParser {
         }
     }
     getTestRunResult(filePath, junit) {
-        const suites = junit.testsuites.testsuite === undefined
-            ? []
-            : junit.testsuites.testsuite.map(ts => {
-                const name = ts.$.name.trim();
-                const time = parseFloat(ts.$.time) * 1000;
-                const sr = new TestSuiteResult(name, this.getGroups(ts), time);
-                return sr;
-            });
+        const suites = [];
+        this.collectSuites(suites, junit.testsuites.testsuite ?? []);
         const seconds = parseFloat(junit.testsuites.$?.time);
         const time = isNaN(seconds) ? undefined : seconds * 1000;
         return new TestRunResult(filePath, suites, time);
+    }
+    collectSuites(results, testsuites, parentName = '') {
+        for (const ts of testsuites) {
+            // Nested suites (e.g. bun test describe blocks) are named after their parents: "file › describe › nested"
+            const ownName = ts.$.name.trim();
+            const name = parentName ? `${parentName} › ${ownName}` : ownName;
+            if (ts.testcase && ts.testcase.length > 0) {
+                const time = parseFloat(ts.$.time) * 1000;
+                results.push(new TestSuiteResult(name, this.getGroups(ts), time));
+            }
+            if (ts.testsuite) {
+                this.collectSuites(results, ts.testsuite, name);
+            }
+        }
     }
     getGroups(suite) {
         if (suite.testcase === undefined) {
@@ -59894,9 +59945,21 @@ class PhpunitJunitParser {
         }
         let message;
         if (typeof failure !== 'string' && failure.$) {
-            message = failure.$.message;
-            if (failure.$.type) {
-                message = message ? `${failure.$.type}: ${message}` : failure.$.type;
+            // Prefer the message attribute. A bare `type` (common for PHPUnit
+            // `<error type="TypeError">…body…</error>` with no message attr) is not
+            // useful on its own — pull a "Type: …" line from the body when present,
+            // otherwise keep the exception type so rendering does not fall back to
+            // an unrelated first body line (e.g. the test name).
+            if (failure.$.message) {
+                message = failure.$.type ? `${failure.$.type}: ${failure.$.message}` : failure.$.message;
+            }
+            else if (failure.$.type && details) {
+                const failureType = failure.$.type;
+                const typedLine = details
+                    .split(/\r?\n/)
+                    .map(detailLine => detailLine.trim())
+                    .find(detailLine => detailLine.startsWith(`${failureType}:`));
+                message = typedLine ?? failureType;
             }
         }
         return {
