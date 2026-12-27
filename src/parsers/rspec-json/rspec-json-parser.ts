@@ -48,8 +48,21 @@ export class RspecJsonParser implements TestParser {
       }
     }
 
+    // A spec file that fails to load, or a failing before/after(:context) hook, is reported only in messages
+    if (rspec.summary.errors_outside_of_examples_count > 0) {
+      const errors = (rspec.messages ?? []).filter(m => m.includes('An error occurred'))
+      for (const message of errors.length > 0 ? errors : [rspec.summary_line]) {
+        const path = /\.\/\S+?\.rb/.exec(message)?.[0] ?? resultsPath
+        const suite = suitesMap[path] ?? (suitesMap[path] = new TestSuiteResult(path, []))
+        const title = message.trim().split('\n')[0]
+        suite.groups.push(
+          new TestGroupResult(null, [new TestCaseResult(title, 'failed', 0, {message, details: message})])
+        )
+      }
+    }
+
     const suites = Object.values(suitesMap)
-    return new TestRunResult(resultsPath, suites, rspec.summary.duration)
+    return new TestRunResult(resultsPath, suites, rspec.summary.duration * 1000)
   }
 
   private processTest(suite: TestSuiteResult, test: RspecExample, result: TestExecutionResult): void {
@@ -65,7 +78,7 @@ export class RspecJsonParser implements TestParser {
     }
 
     const error = this.getTestCaseError(test)
-    const testCase = new TestCaseResult(test.full_description, result, test.run_time ?? 0, error)
+    const testCase = new TestCaseResult(test.full_description, result, (test.run_time ?? 0) * 1000, error)
     group.tests.push(testCase)
   }
 
